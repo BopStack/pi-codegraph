@@ -22,12 +22,23 @@ export type RunnerResult = {
 
 /** Minimal type shape for spawn() result so `as unknown as` avoids @types/node version-specific narrowing. */
 type ChildProcessHandle = {
-	stdout: { on: (event: "data", cb: (chunk: Buffer) => void) => void } | null;
-	stderr: { on: (event: "data", cb: (chunk: Buffer) => void) => void } | null;
+	stdout: OutputStream | null;
+	stderr: OutputStream | null;
+	exitCode: number | null;
+	signalCode: NodeJS.Signals | null;
 	kill: (signal?: NodeJS.Signals | number) => boolean;
 	on: ((event: "error", cb: (err: NodeJS.ErrnoException) => void) => void) &
 		((event: "close", cb: (code: number | null) => void) => void);
 };
+
+type OutputStream = {
+	on: (event: "data", cb: (chunk: Buffer) => void) => void;
+	destroy: () => void;
+};
+
+const READ_DEADLINE_MS = 10 * 60_000;
+const INDEX_DEADLINE_MS = 30 * 60_000;
+const STOP_GRACE_MS = 15_000;
 
 /**
  * Maximum in-memory head bytes (~3x SDK truncation limit of 50KB).
@@ -69,26 +80,71 @@ export const run_codegraph = (
 
 		let stdout_head = "";
 		let stderr = "";
-		let aborted = false;
+		let stop_message: string | undefined;
+		let force_stop: NodeJS.Timeout | undefined;
 		let settled = false;
 
 		const file_stream = createWriteStream(temp_file_path, { flags: "w" });
-		const settle = (result: RunnerResult): void => {
+		const settle = (result: RunnerResult, forced = false): void => {
 			if (settled) {
 				return;
 			}
 			settled = true;
-			file_stream.end(() => resolve(result));
+			clearTimeout(deadline);
+			clearTimeout(force_stop);
+			signal?.removeEventListener("abort", on_abort);
+			if (forced) {
+				file_stream.end();
+				resolve(result);
+			} else {
+				file_stream.end(() => resolve(result));
+			}
 		};
 
 		const child = spawn("codegraph", args as readonly string[], {
 			cwd: cwd ?? process.cwd(),
 			stdio: ["ignore", "pipe", "pipe"],
 		}) as unknown as ChildProcessHandle;
-		const on_abort = (): void => {
-			aborted = true;
-			child.kill("SIGTERM");
+		const stopped = (message: string, forced = false): void => {
+			settle(
+				{
+					stdout_head: message,
+					stderr,
+					exit_code: -1,
+					temp_file_path: forced ? "" : temp_file_path,
+				},
+				forced,
+			);
 		};
+		const stop = (message: string): void => {
+			if (settled || stop_message !== undefined) {
+				return;
+			}
+			stop_message = message;
+			clearTimeout(deadline);
+			force_stop = setTimeout(() => {
+				if (child.exitCode === null && child.signalCode === null) {
+					child.kill("SIGKILL");
+				}
+				// A descendant can keep a pipe open after the CLI exits.
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				stopped(message, true);
+			}, STOP_GRACE_MS);
+			if (child.exitCode === null && child.signalCode === null) {
+				child.kill("SIGTERM");
+			}
+		};
+		const deadline_ms =
+			action === "init" || action === "index" || action === "sync"
+				? INDEX_DEADLINE_MS
+				: READ_DEADLINE_MS;
+		const deadline = setTimeout(() => {
+			stop(
+				`CodeGraph ${action} timed out after ${deadline_ms / 60_000} minutes.`,
+			);
+		}, deadline_ms);
+		const on_abort = (): void => stop("CodeGraph execution was cancelled.");
 
 		signal?.addEventListener("abort", on_abort, { once: true });
 		if (signal?.aborted) {
@@ -107,7 +163,9 @@ export const run_codegraph = (
 		});
 
 		child.on("error", (err: NodeJS.ErrnoException) => {
-			signal?.removeEventListener("abort", on_abort);
+			if (stop_message !== undefined) {
+				return;
+			}
 			settle({
 				stdout_head: `CodeGraph CLI is unavailable on PATH: ${err.message}`,
 				stderr: "",
@@ -117,14 +175,8 @@ export const run_codegraph = (
 		});
 
 		child.on("close", (code: number | null) => {
-			signal?.removeEventListener("abort", on_abort);
-			if (aborted) {
-				settle({
-					stdout_head: "CodeGraph execution was cancelled.",
-					stderr,
-					exit_code: -1,
-					temp_file_path,
-				});
+			if (stop_message !== undefined) {
+				stopped(stop_message);
 				return;
 			}
 			settle({
